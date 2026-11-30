@@ -7,39 +7,53 @@ PART B - HETEROGENEOUS SERVERS
      solved as a continuous-time Markov chain (CTMC) with a geometric queue tail
   6. Discrete-event simulation with heterogeneous servers
   7. Economic analysis: TC = Σ_k Cs_k·s_k + Cw·L, optimised over the staff mix
+  8. Sensitivity sweep over the Junior profile (speed, cost): when does hiring
+     Juniors pay off?
 
 Uses the homogeneous model, paper cases and helpers from paper_homogeneous.py.
 
 Units: time in DAYS, costs in KRW per HOUR (as in the paper, 8-h workday).
-Dependencies: numpy, matplotlib
+Dependencies: numpy, scipy, matplotlib
 """
 import itertools
 import math
 
 import numpy as np
 import matplotlib
+from scipy import sparse
+from scipy.sparse.linalg import spsolve
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from paper_homogeneous import CASES, CW, OUT, MMs, _time_avg_Pn, cost_table, fmt
+
 HET = OUT / "Heterogeneous"
 HET.mkdir(parents=True, exist_ok=True)
 
 # ===========================================================================
-# PART B - HETEROGENEOUS SERVERS (extension)
+# PART B - HETEROGENEOUS SERVERS 
 # ===========================================================================
 
 # Staff types, defined RELATIVE to each project's (μ, Cs) from the paper.
 #   speed: service-rate multiplier  (μ_k = speed · μ)
 #   cost : hourly-cost multiplier   (Cs_k = cost · Cs)
-# With speed 1.5 / 0.5, a 50/50 mix has the same total capacity as the homogeneous
-# team, so the comparison isolates the effect of heterogeneity itself.
+# Senior and Junior speeds are symmetric around 1 (1.5 + 0.5 = 2), so one Senior plus
+# one Junior has the same capacity as two homogeneous staff.
+
 STAFF_TYPES = {
     "Senior": dict(speed=1.5, cost=1.3),
     "Junior": dict(speed=0.5, cost=0.7),
 }
+# "Medior": works exactly like the paper's homogeneous staff. Only used to build
+# teams with the same headcount AND capacity as the homogeneous one when s is odd.
+MEDIOR = dict(speed=1.0, cost=1.0)
 POLICIES = ("fastest", "random")  # how an arriving RFI picks among idle servers
+
+# Sensitivity sweep of the Junior profile (Senior kept fixed at STAFF_TYPES["Senior"])
+SWEEP_JUNIOR_SPEED = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+SWEEP_JUNIOR_COST = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
+SWEEP_PAD = 6  # staff of each type explored beyond the paper's range
 
 
 def _hypoexp_sf(a, b, t):
@@ -93,22 +107,35 @@ class HeteroMMs:
         K, full = len(self.counts), self.counts
         states = list(itertools.product(*[range(n + 1) for n in self.counts]))
         idx = {st: i for i, st in enumerate(states)}
-        Q = np.zeros((len(states), len(states)))
+        n_st = len(states)
+        # Q is very sparse (each state only reaches its neighbours), so it is built as
+        # a list of (row, col, rate) transitions and solved with a sparse solver.
+        rows, cols, rates = [], [], []
+        out_rate = np.zeros(n_st)
         for st in states:
             i = idx[st]
             if st != full:                       # arrival -> starts service at once
                 for k, p in self.route(st).items():
                     nxt = list(st); nxt[k] += 1
-                    Q[i, idx[tuple(nxt)]] += self.lam * p
+                    rows.append(i); cols.append(idx[tuple(nxt)]); rates.append(self.lam * p)
+                    out_rate[i] += self.lam * p
             for k in range(K):                   # departure of a type-k server
                 if st[k] > 0:                    # (from full: queue empty in censored chain)
                     nxt = list(st); nxt[k] -= 1
-                    Q[i, idx[tuple(nxt)]] += st[k] * self.mus[k]
-            Q[i, i] = -Q[i].sum()
-        A = Q.T.copy()
-        A[-1, :] = 1.0
-        rhs = np.zeros(len(states)); rhs[-1] = 1.0
-        pc = np.linalg.solve(A, rhs)             # censored stationary distribution
+                    rows.append(i); cols.append(idx[tuple(nxt)]); rates.append(st[k] * self.mus[k])
+                    out_rate[i] += st[k] * self.mus[k]
+        rows += range(n_st); cols += range(n_st); rates += list(-out_rate)  # diagonal
+        # Balance equations πQ = 0  <=>  Qᵀπᵀ = 0. The last equation is replaced by the
+        # normalisation Σπ = 1: drop the entries of Qᵀ's last row (= Q's last column)
+        # and put a row of ones there instead.
+        rows, cols, rates = np.array(rows), np.array(cols), np.array(rates)
+        keep = cols != n_st - 1
+        A = sparse.csc_matrix(
+            (np.r_[rates[keep], np.ones(n_st)],
+             (np.r_[cols[keep], np.full(n_st, n_st - 1)], np.r_[rows[keep], np.arange(n_st)])),
+            shape=(n_st, n_st))
+        rhs = np.zeros(n_st); rhs[-1] = 1.0
+        pc = spsolve(A, rhs)                     # censored stationary distribution
         r = self.rho
         i_full = idx[full]
         norm = pc.sum() - pc[i_full] + pc[i_full] / (1 - r)
@@ -238,6 +265,52 @@ def hetero_cost_grid(lam, mus, costs, Cw, n_max, policy="fastest"):
     return TC, L, (int(best[0]), int(best[1]))
 
 
+def equal_capacity_mix(c):
+    """Senior/Medior/Junior team with the same headcount AND total capacity as the
+    homogeneous team of s_analysis staff: (s//2) Seniors + (s//2) Juniors, plus one
+    Medior when s is odd. Only the spread of speeds differs from the homogeneous case."""
+    s = c["s_analysis"]
+    pairs, medior = divmod(s, 2)
+    team = [("Senior", STAFF_TYPES["Senior"]["speed"], pairs),
+            ("Medior", MEDIOR["speed"], medior),
+            ("Junior", STAFF_TYPES["Junior"]["speed"], pairs)]
+    team = [t for t in team if t[2] > 0]
+    names = [t[0] for t in team]
+    mus = [c["mu"] * t[1] for t in team]
+    counts = tuple(t[2] for t in team)
+    capacity = sum(n * m for n, m in zip(counts, mus))
+    assert abs(capacity - s * c["mu"]) < 1e-9, "Senior/Junior speeds must sum to 2"
+    return names, mus, counts
+
+
+# ---------------------------------------------------------------------------
+# 8. SENSITIVITY SWEEP OVER THE JUNIOR PROFILE
+# ---------------------------------------------------------------------------
+def junior_sweep(c, vJs=SWEEP_JUNIOR_SPEED, cJs=SWEEP_JUNIOR_COST, pad=SWEEP_PAD,
+                 policy="fastest"):
+    """Optimal (n_Senior, n_Junior) for every Junior profile (speed vJ·μ, cost cJ·Cs),
+    with the Senior fixed. Returns the Junior share of the optimal team, the optimal
+    mixes and whether any optimum hit the edge of the explored grid."""
+    n_max = max(c["range"]) + pad
+    muS = c["mu"] * STAFF_TYPES["Senior"]["speed"]
+    CsS = c["Cs"] * STAFF_TYPES["Senior"]["cost"]
+    n1 = np.arange(n_max + 1)[:, None]
+    n2 = np.arange(n_max + 1)[None, :]
+    share = np.full((len(vJs), len(cJs)), np.nan)
+    best, at_edge = {}, False
+    for i, vJ in enumerate(vJs):
+        # L does not depend on the costs: solve the queue grid once per Junior speed
+        _, L, _ = hetero_cost_grid(c["lam"], [muS, c["mu"] * vJ], [0.0, 0.0], CW,
+                                   n_max, policy)
+        for j, cJ in enumerate(cJs):
+            TC = CsS * n1 + c["Cs"] * cJ * n2 + CW * L
+            b1, b2 = (int(x) for x in np.unravel_index(np.nanargmin(TC), TC.shape))
+            best[vJ, cJ] = (b1, b2, float(TC[b1, b2]))
+            share[i, j] = b2 / (b1 + b2)
+            at_edge |= n_max in (b1, b2)
+    return share, best, at_edge
+
+
 def run_heterogeneous(homog_results=None):
     if homog_results is None:  # optimal homogeneous solution, for comparison
         homog_results = {name: cost_table(c["lam"], c["mu"], c["Cs"], CW, c["range"])
@@ -259,21 +332,22 @@ def run_heterogeneous(homog_results=None):
                   abs(h.prob_Wq_greater_t(1) - m.prob_Wq_greater_t(1)))
         print(f"  {name:24s} max |difference| = {err:.2e}")
 
-    # --- performance measures for a mixed team with the same headcount as the paper
+    # --- performance measures for a mixed team with the same headcount AND capacity
     print("\n" + "=" * 78)
-    print("Performance measures – mixed team with the same headcount s as Tables 7/8")
+    print("Performance measures – mixed team with the same headcount AND capacity as noTables 7/8")
     print("=" * 78)
     mixes = {}
     for name, c in CASES.items():
-        names, mus, _ = staff_params(c)
+        names, mus, mix = equal_capacity_mix(c)
         s = c["s_analysis"]
-        mix = (math.ceil(s / 2), s // 2)
-        mixes[name] = mix
+        mixes[name] = (names, mus, mix)
         hom = MMs(c["lam"], c["mu"], s)
         het = {p: HeteroMMs(c["lam"], mus, mix, p) for p in POLICIES}
         sim = simulate_hetero(c["lam"], mus, mix, "fastest", seed=42)
-        print(f"\n{name}: λ={c['lam']}, s={s} → {mix[0]} {names[0]} "
-              f"(μ={mus[0]:.2f}) + {mix[1]} {names[1]} (μ={mus[1]:.2f})")
+        team = " + ".join(f"{n} {t} (μ={m:.2f})" for t, m, n in zip(names, mus, mix))
+        print(f"\n{name}: λ={c['lam']}, s={s} → {team}")
+        print(f"  capacity: homogeneous = {s * c['mu']:.2f}, heterogeneous = "
+              f"{het['fastest'].M:.2f} RFIs/day")
         print(f"  ρ homogeneous = {hom.rho:.3f}   ρ heterogeneous = {het['fastest'].rho:.3f}")
         print(f"  {'':10s}{'Homog.':>11s}{'Het-fast':>11s}{'Het-fast':>11s}{'Het-rand':>11s}")
         print(f"  {'':10s}{'analyt.':>11s}{'analyt.':>11s}{'simul.':>11s}{'analyt.':>11s}")
@@ -294,6 +368,7 @@ def run_heterogeneous(homog_results=None):
     # --- economic analysis: optimal staff mix
     print("\n" + "=" * 78)
     print("Economic analysis – TC = Σ Cs_k·s_k + Cw·L  (KRW/hour), routing = fastest")
+    print("Baseline staff profiles (STAFF_TYPES); see the sensitivity sweep below.")
     print("=" * 78)
     grids = {}
     for name, c in CASES.items():
@@ -322,19 +397,43 @@ def run_heterogeneous(homog_results=None):
         print(f"  optimal mix = {b1} {names[0]} + {b2} {names[1]}  "
               f"TC = {fmt(TC[b1, b2], 0)}   vs. homogeneous s = {s_opt}: "
               f"TC = {fmt(tc_hom, 0)}  ({diff:+.1f}%)")
+        if b2 == 0:
+            print(f"  note: the optimum uses no {names[1]}s, i.e. it is a homogeneous team "
+                  f"of faster staff (μ = {mus[0]:.2f})")
 
-    # --- Fig: Pn, homogeneous vs heterogeneous
+    # --- sensitivity sweep: when do Juniors pay off?
+    sen = STAFF_TYPES["Senior"]
+    print("\n" + "=" * 78)
+    print("Sensitivity sweep – optimal team for each Junior profile (routing = fastest)")
+    print(f"Senior fixed: μ = {sen['speed']}·μ, Cs = {sen['cost']}·Cs.  "
+          f"Junior: μ = vJ·μ (rows), Cs = cJ·Cs (columns)")
+    print("=" * 78)
+    sweeps = {}
+    for name, c in CASES.items():
+        share, best, at_edge = junior_sweep(c)
+        sweeps[name] = (share, best)
+        print(f"\n{name}")
+        print("  " + "vJ \\ cJ".rjust(8) + "".join(f"{cJ:>9.1f}" for cJ in SWEEP_JUNIOR_COST))
+        for vJ in SWEEP_JUNIOR_SPEED:
+            cells = "".join(f"{f'{best[vJ, cJ][0]}S+{best[vJ, cJ][1]}J':>9s}"
+                            for cJ in SWEEP_JUNIOR_COST)
+            print(f"  {vJ:>8.1f}{cells}")
+        if at_edge:
+            print(f"  warning: some optima lie on the edge of the explored grid "
+                  f"(increase SWEEP_PAD)")
+
+    # --- Fig: Pn, homogeneous vs heterogeneous (same headcount and capacity)
     fig, axs = plt.subplots(1, 3, figsize=(15, 4))
     for ax, (name, c) in zip(axs, CASES.items()):
-        _, mus, _ = staff_params(c)
-        mix = mixes[name]
+        names, mus, mix = mixes[name]
         hom = MMs(c["lam"], c["mu"], c["s_analysis"])
         het = HeteroMMs(c["lam"], mus, mix, "fastest")
         sim = simulate_hetero(c["lam"], mus, mix, "fastest", seed=7)
         n_max = 30 if "3" in name else 22
         ns = np.arange(n_max)
+        team = "+".join(f"{n}{t[0]}" for t, n in zip(names, mix))
         ax.bar(ns, [het.Pn(n) for n in ns], 0.7, color="C0",
-               label=f"Heterogeneous {mix[0]}S+{mix[1]}J – analytical")
+               label=f"Heterogeneous {team} – analytical")
         ax.plot(ns, [sim["Pn"].get(n, 0) for n in ns], "o", ms=5, color="C1",
                 label="Heterogeneous – simulation")
         ax.step(ns, [hom.Pn(n) for n in ns], where="mid", color="0.35", lw=1.5,
@@ -364,7 +463,40 @@ def run_heterogeneous(homog_results=None):
     plt.tight_layout()
     plt.savefig(HET / "fig_hetero_costs.png", dpi=130)
     plt.close()
-    print(f"\nPlots saved to {HET}: fig_hetero_Pn.png, fig_hetero_costs.png")
+
+    # --- Fig: Junior share of the optimal team over the Junior profile
+    vJs, cJs = np.array(SWEEP_JUNIOR_SPEED), np.array(SWEEP_JUNIOR_COST)
+    dv, dc = vJs[1] - vJs[0], cJs[1] - cJs[0]
+    extent = [cJs[0] - dc / 2, cJs[-1] + dc / 2, vJs[0] - dv / 2, vJs[-1] + dv / 2]
+    fig, axs = plt.subplots(1, 3, figsize=(17, 5))
+    for ax, (name, (share, best)) in zip(axs, sweeps.items()):
+        im = ax.imshow(share, origin="lower", cmap="Greens", vmin=0, vmax=1,
+                       extent=extent, aspect="auto")
+        for vJ in vJs:
+            for cJ in cJs:
+                b1, b2, _ = best[vJ, cJ]
+                ax.text(cJ, vJ, f"{b1}S\n{b2}J", ha="center", va="center", fontsize=7,
+                        color="white" if b2 / (b1 + b2) > 0.6 else "black")
+        # Junior as cost-efficient per unit of capacity as the Senior
+        cc = np.linspace(extent[0], extent[1], 50)
+        ax.plot(cc, cc * sen["speed"] / sen["cost"], "--", c="0.3", lw=1,
+                label="equal cost per unit capacity")
+        jun = STAFF_TYPES["Junior"]
+        ax.plot(jun["cost"], jun["speed"], marker="s", ms=22, mfc="none", mec="red",
+                mew=2, ls="none", label="baseline Junior")
+        ax.set_xlim(extent[0], extent[1]); ax.set_ylim(extent[2], extent[3])
+        ax.set_title(name)
+        ax.set_xlabel("Junior cost  cJ (× Cs)")
+        ax.set_ylabel("Junior speed  vJ (× μ)")
+        cb = fig.colorbar(im, ax=ax, fraction=0.046)
+        cb.set_label("Share of Juniors in the optimal team")
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="lower center", ncol=2,
+               markerscale=0.5, fontsize=9, frameon=False)
+    plt.tight_layout(rect=(0, 0.06, 1, 1))
+    plt.savefig(HET / "fig_hetero_sweep.png", dpi=130)
+    plt.close()
+    print(f"\nPlots saved to {HET}: fig_hetero_Pn.png, fig_hetero_costs.png, "
+          f"fig_hetero_sweep.png")
 
 
 def main():
