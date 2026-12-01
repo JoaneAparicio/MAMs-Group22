@@ -545,13 +545,15 @@ def compute_spt_heterogeneous(hom=None, spt=None, seed=42):
 
     optima = pd.DataFrame([
         {"model": "Paper (homogeneous μ=1.67)", "discipline": "FCFS",
-         "optimal team": f"s = {s_hf}", "L": L_hf, "Total": tc_hf},
+         "method": "analytical – paper", "optimal team": f"s = {s_hf}",
+         "L": L_hf, "Total": tc_hf},
         {"model": "Paper (homogeneous μ=1.67)", "discipline": "SPT",
-         "optimal team": f"s = {s_hs}", "L": L_hs, "Total": tc_hs},
+         "method": "simulated", "optimal team": f"s = {s_hs}", "L": L_hs, "Total": tc_hs},
         {"model": "Real team (coordinators + GC modelers)", "discipline": "FCFS",
-         "optimal team": team_str(bf), "L": Lf[bf], "Total": TCf[bf]},
+         "method": "analytical – CTMC", "optimal team": team_str(bf),
+         "L": Lf[bf], "Total": TCf[bf]},
         {"model": "Real team (coordinators + GC modelers)", "discipline": "SPT",
-         "optimal team": team_str(bs), "L": Ls[bs], "Total": TCs[bs]},
+         "method": "simulated", "optimal team": team_str(bs), "L": Ls[bs], "Total": TCs[bs]},
     ])
     optima["vs paper FCFS (%)"] = (optima["Total"] - tc_hf) / tc_hf * 100
 

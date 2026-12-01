@@ -8,6 +8,8 @@ paper_heterogeneous.py (servers with different rates):
                         (shortest processing time first), any set of server rates
   - mm1_spt_Wq        : exact mean wait of M/M/1-SPT (Phipps, 1956), used to
                         validate the simulator
+  - mms_spt_approx    : analytical APPROXIMATION of M/M/s-SPT (Cobham's priority
+                        formula with one class per RFI size); exact only for s = 1
   - summarize         : performance measures of a simulated run (L, W, Wq, P(W>1),
                         95th percentile, waiting time of the 10% longest RFIs, Pn)
   - wait_by_size      : mean waiting time per RFI-size decile (fairness of SPT)
@@ -115,6 +117,47 @@ def mm1_spt_Wq(lam, mu):
         return W0 / (1 - sigma) ** 2 * mu * math.exp(-mu * x)
 
     return quad(wq_of_size, 0, math.inf)[0]
+
+
+def erlang_c(s, a):
+    """Probability that an arrival has to wait in M/M/s (Erlang C), a = λ/μ < s."""
+    tail = a**s / math.factorial(s) / (1 - a / s)
+    return tail / (sum(a**n / math.factorial(n) for n in range(s)) + tail)
+
+
+def mms_spt_Wq_approx(lam, mu, s):
+    """Analytical APPROXIMATION of the mean waiting time of M/M/s with non-preemptive
+    SPT. No exact formula exists for s > 1.
+
+    Cobham's formula for non-preemptive priority classes in M/M/s, extended to a
+    continuum of classes (one class per RFI size x, shorter = higher priority):
+        Wq(x) = W0 / (1 - σ(x))²
+        W0    = C(s, a) / (sμ)        Erlang C · mean time until the next departure
+        σ(x)  = load per server of the RFIs of size ≤ x
+              = λ/(sμ) · (1 - e^{-μx}(1 + μx))
+        Wq    = ∫ Wq(x) μ e^{-μx} dx
+    It is exact for s = 1 (it reduces to mm1_spt_Wq). For s > 1 it assumes that the
+    time until a server frees up behaves as under FCFS (memoryless, rate sμ); under
+    SPT which RFIs are in service depends on their size, so this no longer holds and
+    the formula underestimates Wq (about 5-20% for the paper's cases)."""
+    a = lam / mu
+    rho = a / s
+    W0 = erlang_c(s, a) / (s * mu)
+
+    def wq_of_size(x):
+        sigma = rho * (1 - math.exp(-mu * x) * (1 + mu * x))
+        return W0 / (1 - sigma) ** 2 * mu * math.exp(-mu * x)
+
+    return quad(wq_of_size, 0, math.inf)[0]
+
+
+def mms_spt_approx(lam, mu, s):
+    """L, Lq, W, Wq of M/M/s-SPT from mms_spt_Wq_approx (NaN if unstable)."""
+    if lam >= s * mu:
+        return {k: float("nan") for k in ("L", "Lq", "W", "Wq")}
+    Wq = mms_spt_Wq_approx(lam, mu, s)
+    W = Wq + 1 / mu
+    return {"L": lam * W, "Lq": lam * Wq, "W": W, "Wq": Wq}
 
 # ---------------------------------------------------------------------------
 # FCFS vs SPT COMPARISON: TABLE ROWS AND FAIRNESS

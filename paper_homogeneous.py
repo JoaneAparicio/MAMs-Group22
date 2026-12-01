@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from priority import (COMPARE_ROWS, mm1_spt_Wq, simulate_spt_core, summarize,
+from priority import (COMPARE_ROWS, mm1_spt_Wq, mms_spt_approx, simulate_spt_core, summarize,
                       wait_by_size)
 
 HOURS_PER_DAY = 8
@@ -285,30 +285,47 @@ def compute_spt_homogeneous(hom, seed=42, validation=(2.4, 3.0, 3)):
       validation : SPT simulator vs the exact M/M/1-SPT result (Series)
       perf       : {project: FCFS vs SPT measures at the analysed s} (same RFIs)
       wait       : {project: mean Wq (days) per RFI-size decile, FCFS and SPT}
-      costs      : {project: L and total cost per s, FCFS (analytical) vs SPT (sim.)}
-      s_opt      : {project: optimal s under SPT}
+      costs      : {project: L and total cost per s: FCFS (analytical), SPT (sim.)
+                    and SPT (analytical approximation, with its error vs simulation)}
+      s_opt      : {project: optimal s under SPT (simulated)}
+      s_opt_approx : {project: optimal s under SPT with the analytical approximation}
     """
     lam1, mu1, seed1 = validation
     sim1 = simulate_mms_spt(lam1, mu1, 1, seed=seed1, pn=False)
     val = pd.Series({"λ": lam1, "μ": mu1, "ρ": lam1 / mu1,
                      "Wq FCFS exact": MMs(lam1, mu1, 1).Wq(),
                      "Wq SPT exact (Phipps)": mm1_spt_Wq(lam1, mu1),
+                     "Wq SPT approximation (s=1, must equal Phipps)":
+                         mms_spt_approx(lam1, mu1, 1)["Wq"],
                      "Wq SPT simulated": sim1["Wq"]})
-    perf, wait, costs, s_opt = {}, {}, {}, {}
+    perf, wait, costs, s_opt, s_opt_approx = {}, {}, {}, {}, {}
     for name, c in CASES.items():
         lam, mu, s = c["lam"], c["mu"], c["s_analysis"]
         fc = simulate_mms(lam, mu, s, seed=seed)
         sp = simulate_mms_spt(lam, mu, s, seed=seed)
         df = measures_frame({"FCFS analytical": analytical_measures(MMs(lam, mu, s)),
-                             "FCFS simulated": fc, "SPT simulated": sp}, COMPARE_ROWS)
+                             "FCFS simulated": fc, "SPT simulated": sp,
+                             "SPT approximation": mms_spt_approx(lam, mu, s)},
+                            COMPARE_ROWS)
         df["SPT vs FCFS (%)"] = ((df["SPT simulated"] - df["FCFS simulated"])
                                  / df["FCFS simulated"] * 100
                                  ).where(df["FCFS simulated"] > 1e-9)
+        df["approx. vs sim. (%)"] = ((df["SPT approximation"] - df["SPT simulated"])
+                                     / df["SPT simulated"] * 100)
         perf[name] = df
         wait[name] = pd.DataFrame({"FCFS": wait_by_size(fc), "SPT": wait_by_size(sp)},
                                   index=pd.Index(range(1, 11), name="RFI size decile"))
         rows_s, s_opt[name] = cost_table_spt(lam, mu, c["Cs"], CW, c["range"])
         f, p = hom["costs"][name], cost_frame(rows_s)
+        L_ap = pd.Series({s_: mms_spt_approx(lam, mu, s_)["L"] for s_ in c["range"]})
+        tc_ap = c["Cs"] * L_ap.index.to_series() + CW * L_ap
+        s_opt_approx[name] = int(tc_ap.idxmin())
         costs[name] = pd.DataFrame({"L FCFS": f["L"], "Total FCFS": f["Total"],
-                                    "L SPT": p["L"], "Total SPT": p["Total"]})
-    return dict(validation=val, perf=perf, wait=wait, costs=costs, s_opt=s_opt)
+                                    "L SPT": p["L"], "Total SPT": p["Total"],
+                                    "L SPT approx.": L_ap, "Total SPT approx.": tc_ap})
+        # error on L (robust). The error on Wq is only reported in `perf`, where Wq is
+        # measured directly: here it would have to be backed out as L/λ - 1/μ, which
+        # is pure sampling noise when the wait is small.
+        costs[name]["L approx. vs sim. (%)"] = (L_ap - p["L"]) / p["L"] * 100
+    return dict(validation=val, perf=perf, wait=wait, costs=costs, s_opt=s_opt,
+                s_opt_approx=s_opt_approx)
