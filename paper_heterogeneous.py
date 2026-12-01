@@ -21,26 +21,27 @@ PART B - HETEROGENEOUS SERVERS (applied to Project 3 only)
      Project 3: paper's approximation vs real team, fairness for long RFIs, the
      optimal staff mix and the GC modeler break-even cost under each discipline
 
-Uses the homogeneous model, paper cases and helpers from paper_homogeneous.py.
+Uses the homogeneous model, paper cases and helpers from paper_homogeneous.py,
+and the SPT engine and shared simulation measures from priority.py.
+
+The compute_* functions only COMPUTE and return pandas DataFrames; the tables and
+figures are made in results.ipynb.
 
 Units: time in DAYS, costs in KRW per HOUR (as in the paper, 8-h workday).
-Dependencies: numpy, scipy, matplotlib
+Dependencies: numpy, scipy, pandas
 """
 import itertools
 import math
 
 import numpy as np
-import matplotlib
+import pandas as pd
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-
-from paper_homogeneous import (CASES, COMPARE_ROWS, CW, HOURS_PER_DAY, OUT, MMs,
-                               cost_table, cost_table_spt, fmt, simulate_mms,
-                               simulate_mms_spt, simulate_spt_core, summarize,
-                               wait_by_size)
+from paper_homogeneous import (CASES, CW, HOURS_PER_DAY, OUT, MMs, analytical_measures,
+                               cost_frame, cost_table, cost_table_spt, measures_frame,
+                               simulate_mms, simulate_mms_spt)
+from priority import COMPARE_ROWS, simulate_spt_core, summarize, wait_by_size
 
 HET = OUT / "Heterogeneous"
 HET.mkdir(parents=True, exist_ok=True)
@@ -302,16 +303,31 @@ def hetero_cost_grid(lam, mus, costs, Cw, n_max, policy="fastest"):
     return TC, L, (int(best[0]), int(best[1]))
 
 
+def best_per_headcount(TC, s_tot):
+    """(TC, n_C) of the cheapest split of s_tot staff in the TC grid (None if unstable)."""
+    cand = [(TC[n1, s_tot - n1], n1) for n1 in range(s_tot + 1)
+            if n1 < TC.shape[0] and s_tot - n1 < TC.shape[1]
+            and not np.isnan(TC[n1, s_tot - n1])]
+    return min(cand) if cand else None
+
+
 def paper_approx(s=None):
     """The paper's homogeneous model of Project 3 (μ = 1.67 for every staff member)."""
     return MMs(P3["lam"], P3["mu"], P3["s_analysis"] if s is None else s)
 
 
-def homog_optimum(homog_results=None):
-    """(rows, s_opt) of the paper's homogeneous cost table for Project 3."""
-    if homog_results is not None:
-        return homog_results[P3_NAME]
-    return cost_table(P3["lam"], P3["mu"], P3["Cs"], CW, P3["range"])
+def homog_p3(hom=None):
+    """(cost DataFrame, optimal s) of the paper's homogeneous model for Project 3.
+    hom: output of paper_homogeneous.compute_homogeneous (recomputed if None)."""
+    if hom is not None:
+        return hom["costs"][P3_NAME], hom["s_opt"][P3_NAME]
+    rows, s_opt = cost_table(P3["lam"], P3["mu"], P3["Cs"], CW, P3["range"])
+    return cost_frame(rows), s_opt
+
+
+def staff_table():
+    return pd.DataFrame({t: {"μ (RFIs/day)": mu, "Cs (KRW/h)": cs, "in actual team": n}
+                         for (t, (mu, cs)), n in zip(STAFF.items(), ACTUAL_TEAM)}).T
 
 
 # ---------------------------------------------------------------------------
@@ -337,201 +353,107 @@ def modeler_cost_sweep(ratios=SWEEP_MOD_COST, n_max=SWEEP_N_MAX, policy="fastest
         b1, b2 = (int(x) for x in np.unravel_index(np.nanargmin(TC), TC.shape))
         best[float(r)] = (b1, b2, float(TC[b1, b2]))
         at_edge |= n_max in (b1, b2)
+    return best, L, breakeven_ratio(L), at_edge
+
+
+def breakeven_ratio(L):
+    """Cs_M / Cs_C below which GC modelers enter the optimal team (TC linear in Cs_M)."""
+    CsC = STAFF["BIM coordinator"][1]
+    n1 = np.arange(L.shape[0])[:, None]
+    n2 = np.arange(L.shape[1])[None, :]
     tc_coord_only = np.nanmin(CsC * n1[:, 0] + CW * L[:, 0])
     with np.errstate(invalid="ignore", divide="ignore"):
         cs_star = (tc_coord_only - CsC * n1 - CW * L) / n2
-    breakeven = float(np.nanmax(cs_star[:, 1:])) / CsC
-    return best, L, breakeven, at_edge
+    return float(np.nanmax(cs_star[:, 1:])) / CsC
 
 
-def run_heterogeneous(homog_results=None):
+def compute_heterogeneous(hom=None, seed=42, seed_pn=7):
+    """Part B – Project 3 with its real team. hom: output of compute_homogeneous.
+    Returns a dict with:
+      staff, summary          : staff types and key numbers (Series)
+      validation_err          : HeteroMMs with one type vs the homogeneous M/M/s
+      perf, util              : real team vs the paper's M/M/3 (Tables 7/8)
+      pn                      : Pn of the real team (analytical, simulated) and paper
+      TC, L, best             : cost and L grids over (n_C, n_M), optimal team
+      by_headcount, scenarios : best mix per headcount; paper's alternatives (5.3)
+      sweep, sweep_L          : optimal team per GC modeler cost; L grid of the sweep
+      breakeven               : Cs_M / Cs_C below which GC modelers pay off
+    """
     lam = P3["lam"]
-    rows_h, s_opt_h = homog_optimum(homog_results)
-    tc_hom_opt = next(r["TC"] for r in rows_h if r["s"] == s_opt_h)
-
-    print("=" * 78)
-    print(f"PART B - HETEROGENEOUS SERVERS: {P3_NAME} with its real mixed team")
-    print("=" * 78)
-    print("Staff types (paper, Section 5.1 and 5.3):")
-    for t, (mu, cs) in STAFF.items():
-        print(f"  {t:16s} μ = {mu:.2f} RFIs/day   Cs = {cs:,.0f} KRW/h")
-    print(f"Paper's approximation: homogeneous M/M/{P3['s_analysis']} with μ = {P3['mu']}"
-          f" and Cs = {P3['Cs']:,} KRW/h (team averages)")
-
-    # --- sanity check: one single type must reproduce the homogeneous model
-    h = HeteroMMs(lam, [P3["mu"]], [P3["s_analysis"]])
-    m = paper_approx()
-    err = max(abs(h.L() - m.L()), abs(h.W() - m.W()),
-              abs(h.prob_W_greater_t(1) - m.prob_W_greater_t(1)),
-              abs(h.prob_Wq_greater_t(1) - m.prob_Wq_greater_t(1)))
-    print(f"\nValidation: HeteroMMs with a single type vs. homogeneous M/M/s: "
-          f"max |difference| = {err:.2e}")
-
-    # --- performance: real team vs the paper's homogeneous approximation
-    print("\n" + "=" * 78)
-    print(f"Performance measures – real team ({team_str(ACTUAL_TEAM, True)}) vs the "
-          f"paper (Tables 7/8)")
-    print("=" * 78)
-    hom = paper_approx()
-    het = {p: HeteroMMs(lam, MUS, ACTUAL_TEAM, p) for p in POLICIES}
-    sim = simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", seed=42)
-    hf, hr = het["fastest"], het["random"]
-    print(f"λ = {lam}   capacity: paper = {P3['s_analysis'] * P3['mu']:.2f}, "
-          f"real = {hf.M:.2f} RFIs/day   ρ paper = {hom.rho:.3f}, ρ real = {hf.rho:.3f}")
-    print(f"  {'':10s}{'Paper':>11s}{'Real-fast':>11s}{'Real-fast':>11s}{'Real-rand':>11s}")
-    print(f"  {'':10s}{'M/M/3':>11s}{'analyt.':>11s}{'simul.':>11s}{'analyt.':>11s}")
-    measures = [("L", "L", lambda x: x.L()), ("Lq", "Lq", lambda x: x.Lq()),
-                ("W (days)", "W", lambda x: x.W()), ("Wq (days)", "Wq", lambda x: x.Wq()),
-                ("P(W>1)", "PW1", lambda x: x.prob_W_greater_t(1)),
-                ("P(Wq>1)", "PWq1", lambda x: x.prob_Wq_greater_t(1))]
-    for label, simkey, f in measures:
-        print(f"  {label:10s}{fmt(f(hom), 5):>11s}{fmt(f(hf), 5):>11s}"
-              f"{fmt(sim[simkey], 5):>11s}{fmt(f(hr), 5):>11s}")
-    for j, t in enumerate(NAMES):
-        print(f"  Utilization {t:16s} analyt.(fast) = {fmt(hf.utilization()[j], 3)}"
-              f"   simul.(fast) = {fmt(sim['util'][j], 3)}"
-              f"   analyt.(rand) = {fmt(hr.utilization()[j], 3)}")
-    print(f"  -> the homogeneous approximation {'under' if hf.L() > hom.L() else 'over'}"
-          f"estimates L by {abs(hf.L() - hom.L()) / hf.L() * 100:.1f}% "
-          f"(routing = fastest)")
-
-    # --- economic analysis: optimal coordinator / GC modeler mix
-    print("\n" + "=" * 78)
-    print("Economic analysis – TC = Cs_C·n_C + Cs_M·n_M + Cw·L  (KRW/hour), routing = fastest")
-    print("=" * 78)
-    TC, L, (b1, b2) = hetero_cost_grid(lam, MUS, COSTS, CW, N_MAX)
-    print(f"  {'s total':>7s}{'best mix':>10s}{'L':>9s}{'Total':>12s}")
-    for s_tot in P3["range"]:
-        cand = [(TC[n1, s_tot - n1], n1) for n1 in range(s_tot + 1)
-                if s_tot - n1 <= N_MAX and not np.isnan(TC[n1, s_tot - n1])]
-        if not cand:
-            print(f"  {s_tot:>7d}{'unstable':>10s}")
-            continue
-        tc, n1 = min(cand)
-        mark = "  <-- optimal" if (n1, s_tot - n1) == (b1, b2) else ""
-        print(f"  {s_tot:>7d}{team_str((n1, s_tot - n1)):>10s}"
-              f"{fmt(L[n1, s_tot - n1]):>9s}{fmt(tc, 0):>12s}{mark}")
-    if b1 + b2 not in P3["range"]:
-        print(f"  (optimum outside the paper's range) {team_str((b1, b2))}  "
-              f"TC = {fmt(TC[b1, b2], 0)}")
-
-    print("\n  Scenarios (paper, end of Section 5.3) and the optimum:")
-    print(f"  {'':26s}{'team':>7s}{'ρ':>7s}{'L':>8s}{'W (h)':>8s}{'Service':>10s}"
-          f"{'Waiting':>11s}{'Total':>11s}")
-    scen = dict(SCENARIOS)
-    scen["Optimal mix"] = (b1, b2)
-    tc_actual = TC[ACTUAL_TEAM]
-    for label, team in scen.items():
-        mm = HeteroMMs(lam, MUS, team, "fastest")
-        serv = COSTS[0] * team[0] + COSTS[1] * team[1]
-        print(f"  {label:26s}{team_str(team):>7s}{mm.rho:>7.2f}{fmt(mm.L()):>8s}"
-              f"{fmt(mm.W() * HOURS_PER_DAY):>8s}{fmt(serv, 0):>10s}"
-              f"{fmt(CW * mm.L(), 0):>11s}{fmt(TC[team], 0):>11s}")
-    tc_paper3 = next(r["TC"] for r in rows_h if r["s"] == P3["s_analysis"])
-    print(f"\n  Actual team: real model TC = {fmt(tc_actual, 0)}   vs paper's homogeneous "
-          f"s = {P3['s_analysis']}: TC = {fmt(tc_paper3, 0)}")
-    print(f"  Optimal mix {team_str((b1, b2))}: TC = {fmt(TC[b1, b2], 0)}   vs paper's "
-          f"homogeneous optimum s = {s_opt_h}: TC = {fmt(tc_hom_opt, 0)}  "
-          f"({(TC[b1, b2] - tc_hom_opt) / tc_hom_opt * 100:+.1f}%)")
-    print(f"  Saving of the optimal mix vs the actual team: "
-          f"{fmt(tc_actual - TC[b1, b2], 0)} KRW/h "
-          f"({(tc_actual - TC[b1, b2]) / tc_actual * 100:.1f}%)")
-
-    # --- sensitivity sweep: up to which GC modeler cost do they pay off?
+    costs_h, s_opt_h = homog_p3(hom)
     CsC = STAFF["BIM coordinator"][1]
-    print("\n" + "=" * 78)
-    print("Sensitivity sweep – optimal team vs GC modeler cost (routing = fastest)")
-    print(f"Fixed (paper): μ_C = {MUS[0]:g}, μ_M = {MUS[1]:g} RFIs/day, Cs_C = {CsC:,} KRW/h."
-          f"  Swept: Cs_M = ratio·Cs_C")
-    print("=" * 78)
-    best, Lg, breakeven, at_edge = modeler_cost_sweep()
-    print(f"  {'ratio':>6s}{'Cs_M (KRW/h)':>14s}{'optimal team':>14s}{'L':>7s}{'Total':>11s}")
-    base_ratio = CS_MODELER / CsC
-    for r in SWEEP_PRINT:
-        n1, n2, tc = best[r]
-        mark = "  <-- paper (derived)" if abs(r - base_ratio) < 1e-3 else ""
-        print(f"  {r:>6.2f}{fmt(r * CsC, 0):>14s}{team_str((n1, n2)):>14s}"
-              f"{fmt(Lg[n1, n2]):>7s}{fmt(tc, 0):>11s}{mark}")
-    print(f"  Break-even: GC modelers enter the optimal team only if Cs_M < "
-          f"{breakeven:.3f}·Cs_C = {breakeven * CsC:,.0f} KRW/h "
-          f"(derived paper value: {CS_MODELER:,.0f} KRW/h = {base_ratio:.2f}·Cs_C)")
-    print(f"  Note: adding GC modelers to {team_str((3, 0))} raises L "
-          f"({fmt(Lg[3, 0])} -> {fmt(Lg[3, 1])} with one modeler): when the coordinators"
-          f" are busy, RFIs go to a slow server instead of waiting a little longer.")
-    if at_edge:
-        print("  warning: some optima lie on the edge of the explored grid "
-              "(increase SWEEP_N_MAX)")
 
-    # --- Fig: Pn, real team vs the paper's approximation
-    fig, ax = plt.subplots(figsize=(7, 4.2))
-    sim7 = simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", seed=7)
+    # validation: one single type must reproduce the homogeneous model
+    a = analytical_measures(HeteroMMs(lam, [P3["mu"]], [P3["s_analysis"]]))
+    b = analytical_measures(paper_approx())
+    validation_err = max(abs(a[k] - b[k]) for k in ("L", "W", "PW1", "PWq1"))
+
+    # performance: real team vs the paper's homogeneous approximation
+    hom_m = paper_approx()
+    hf = HeteroMMs(lam, MUS, ACTUAL_TEAM, "fastest")
+    hr = HeteroMMs(lam, MUS, ACTUAL_TEAM, "random")
+    sim = simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", seed=seed)
+    perf = measures_frame({f"Paper M/M/{P3['s_analysis']}": analytical_measures(hom_m),
+                           "Real fastest (analytical)": analytical_measures(hf),
+                           "Real fastest (simulated)": sim,
+                           "Real random (analytical)": analytical_measures(hr)})
+    util = pd.DataFrame({"fastest (analytical)": hf.utilization(),
+                         "fastest (simulated)": sim["util"],
+                         "random (analytical)": hr.utilization()}, index=NAMES)
+    sim_pn = simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", seed=seed_pn)
     ns = np.arange(30)
-    ax.bar(ns, [hf.Pn(n) for n in ns], 0.7, color="C0",
-           label=f"Real team {team_str(ACTUAL_TEAM)} – analytical")
-    ax.plot(ns, [sim7["Pn"].get(n, 0) for n in ns], "o", ms=5, color="C1",
-            label="Real team – simulation")
-    ax.step(ns, [hom.Pn(n) for n in ns], where="mid", color="0.35", lw=1.5,
-            label=f"Paper: homogeneous s={P3['s_analysis']}, μ={P3['mu']}")
-    ax.set_title(P3_NAME)
-    ax.set_xlabel("No. of RFIs in the system (n)")
-    ax.set_ylabel("Pn")
-    ax.legend(fontsize=8)
-    plt.tight_layout()
-    plt.savefig(HET / "fig_hetero_Pn.png", dpi=130)
-    plt.close()
+    pn = pd.DataFrame({"Real team (analytical)": [hf.Pn(n) for n in ns],
+                       "Real team (simulated)": [sim_pn["Pn"].get(n, 0) for n in ns],
+                       "Paper M/M/3": [hom_m.Pn(n) for n in ns]},
+                      index=pd.Index(ns, name="n"))
 
-    # --- Fig: total-cost heatmap over the staff mix
-    fig, ax = plt.subplots(figsize=(7, 5.5))
-    tc_min = np.nanmin(TC)
-    cmap = plt.get_cmap("Blues").copy()
-    cmap.set_bad("0.92")  # unstable mixes (ρ ≥ 1)
-    im = ax.imshow(np.ma.masked_invalid(TC), origin="lower", cmap=cmap,
-                   vmin=tc_min, vmax=2 * tc_min)
-    ax.plot(b2, b1, marker="*", ms=18, color="white", mec="black", ls="none",
-            label=f"Optimal mix {team_str((b1, b2))}")
-    ax.plot(ACTUAL_TEAM[1], ACTUAL_TEAM[0], marker="s", ms=14, mfc="none", mec="red",
-            mew=2, ls="none", label=f"Actual team {team_str(ACTUAL_TEAM)}")
-    ax.set_title(f"{P3_NAME}: total cost over the staff mix")
-    ax.set_xlabel(f"No. of {NAMES[1]}s")
-    ax.set_ylabel(f"No. of {NAMES[0]}s")
-    ax.legend(loc="upper right", fontsize=8)
-    cb = fig.colorbar(im, ax=ax, fraction=0.046)
-    cb.set_label("Total cost (KRW/hour, capped at 2× min)")
-    plt.tight_layout()
-    plt.savefig(HET / "fig_hetero_costs.png", dpi=130)
-    plt.close()
+    # economic analysis: optimal coordinator / GC modeler mix
+    TC, L, best = hetero_cost_grid(lam, MUS, COSTS, CW, N_MAX)
+    rows = []
+    for s_tot in P3["range"]:
+        bh = best_per_headcount(TC, s_tot)
+        t = (bh[1], s_tot - bh[1]) if bh else None
+        rows.append({"s total": s_tot, "best team": team_str(t) if t else "unstable",
+                     "L": L[t] if t else np.nan, "Total": bh[0] if bh else np.nan,
+                     "optimal": t == best})
+    by_headcount = pd.DataFrame(rows).set_index("s total")
 
-    # --- Fig: total cost vs GC modeler cost, for every team that is optimal somewhere
-    fig, ax = plt.subplots(figsize=(8, 4.8))
-    ratios = np.array(list(best))
-    cs_m = ratios * CsC
-    teams = list(dict.fromkeys(b[:2] for b in best.values()))   # in order of appearance
-    for k, (n1, n2) in enumerate(teams):
-        ax.plot(cs_m, CsC * n1 + cs_m * n2 + CW * Lg[n1, n2], lw=1.2, color=f"C{k}",
-                label=f"{team_str((n1, n2))}  (L = {Lg[n1, n2]:.2f})")
-    ax.plot(cs_m, [b[2] for b in best.values()], color="black", lw=2.5, alpha=0.35,
-            label="optimal total cost")
-    ax.axvline(breakeven * CsC, color="0.3", ls=":",
-               label=f"break-even Cs_M = {breakeven * CsC:,.0f}")
-    ax.axvline(CS_MODELER, color="purple", ls="--",
-               label=f"paper (derived) Cs_M = {CS_MODELER:,.0f}")
-    ax.set_xlim(0, CsC)
-    ax.set_ylim(0.95 * min(b[2] for b in best.values()),
-                1.15 * max(b[2] for b in best.values()))
-    ax.set_title(f"{P3_NAME}: optimal team vs GC modeler cost "
-                 f"(μ_C = {MUS[0]:g}, μ_M = {MUS[1]:g})")
-    ax.set_xlabel("GC modeler cost  Cs_M (KRW/hour)")
-    ax.set_ylabel("Total cost (KRW/hour)")
-    sec = ax.secondary_xaxis("top", functions=(lambda x: x / CsC, lambda r: r * CsC))
-    sec.set_xlabel("Cs_M / Cs_coordinator")
-    ax.legend(fontsize=8, loc="lower right")
-    plt.tight_layout()
-    plt.savefig(HET / "fig_hetero_sweep.png", dpi=130)
-    plt.close()
-    print(f"\nPlots saved to {HET}: fig_hetero_Pn.png, fig_hetero_costs.png, "
-          f"fig_hetero_sweep.png")
+    scen = dict(SCENARIOS, **{"Optimal mix": best})
+    rows = []
+    for label, t in scen.items():
+        mm = HeteroMMs(lam, MUS, t, "fastest")
+        rows.append({"scenario": label, "team": team_str(t), "ρ": mm.rho, "L": mm.L(),
+                     "W (hours)": mm.W() * HOURS_PER_DAY,
+                     "Service": COSTS[0] * t[0] + COSTS[1] * t[1],
+                     "Waiting": CW * mm.L(), "Total": TC[t]})
+    scenarios = pd.DataFrame(rows).set_index("scenario")
 
+    # sensitivity sweep over the GC modeler cost
+    sw, sweep_L, breakeven, at_edge = modeler_cost_sweep()
+    sweep = pd.DataFrame([{"ratio": r, "Cs_M (KRW/h)": r * CsC, "n_C": n1, "n_M": n2,
+                           "team": team_str((n1, n2)), "L": sweep_L[n1, n2], "Total": tc}
+                          for r, (n1, n2, tc) in sw.items()]).set_index("ratio")
 
+    tc_hom_opt = costs_h.loc[s_opt_h, "Total"]
+    summary = pd.Series({
+        "capacity paper (RFIs/day)": P3["s_analysis"] * P3["mu"],
+        "capacity real (RFIs/day)": hf.M,
+        "ρ paper": hom_m.rho, "ρ real": hf.rho,
+        "L gap paper vs real (%)": (hom_m.L() - hf.L()) / hf.L() * 100,
+        "TC actual team, real model": TC[ACTUAL_TEAM],
+        "TC actual team, paper model (s=3)": costs_h.loc[P3["s_analysis"], "Total"],
+        "optimal team": team_str(best), "TC optimal team": TC[best],
+        "paper optimal s": s_opt_h, "TC paper optimum": tc_hom_opt,
+        "optimal team vs paper optimum (%)": (TC[best] - tc_hom_opt) / tc_hom_opt * 100,
+        "saving vs actual team (%)": (TC[ACTUAL_TEAM] - TC[best]) / TC[ACTUAL_TEAM] * 100,
+        "Cs_M derived (KRW/h)": CS_MODELER,
+        "break-even Cs_M (KRW/h)": breakeven * CsC,
+        "sweep optimum on grid edge": at_edge,
+    })
+    return dict(staff=staff_table(), summary=summary, validation_err=validation_err,
+                perf=perf, util=util, pn=pn, TC=TC, L=L, best=best,
+                by_headcount=by_headcount, scenarios=scenarios,
+                sweep=sweep, sweep_L=sweep_L, breakeven=breakeven)
 
 
 # ---------------------------------------------------------------------------
@@ -559,169 +481,85 @@ def cost_from_L(L, cs_m=CS_MODELER):
     return STAFF["BIM coordinator"][1] * n1 + cs_m * n2 + CW * L
 
 
-def breakeven_ratio(L):
-    """Cs_M / Cs_C below which GC modelers enter the optimal team (TC linear in Cs_M)."""
-    CsC = STAFF["BIM coordinator"][1]
-    n1 = np.arange(L.shape[0])[:, None]
-    n2 = np.arange(L.shape[1])[None, :]
-    tc_coord_only = np.nanmin(CsC * n1[:, 0] + CW * L[:, 0])
-    with np.errstate(invalid="ignore", divide="ignore"):
-        cs_star = (tc_coord_only - CsC * n1 - CW * L) / n2
-    return float(np.nanmax(cs_star[:, 1:])) / CsC
-
-
-def best_per_headcount(TC, s_tot):
-    cand = [(TC[n1, s_tot - n1], n1) for n1 in range(s_tot + 1)
-            if n1 < TC.shape[0] and s_tot - n1 < TC.shape[1]
-            and not np.isnan(TC[n1, s_tot - n1])]
-    return min(cand) if cand else None
-
-
-def run_spt_heterogeneous(homog_results=None, homog_spt=None):
+def compute_spt_heterogeneous(hom=None, spt=None, seed=42):
+    """FCFS vs SPT for Project 3: the paper's M/M/3 vs the real team.
+    hom, spt: outputs of compute_homogeneous / compute_spt_homogeneous. Returns:
+      perf        : the 4 configurations with the same simulated RFIs
+      wait        : mean Wq (days) per RFI-size decile, the 4 configurations
+      by_headcount: best mix per headcount, FCFS (analytical) vs SPT (simulated)
+      scenarios   : paper's alternatives (5.3) and the optimum of each discipline
+      optima      : optimal staffing of the 4 model variants
+      breakeven   : GC modeler break-even cost under each discipline
+      Lf, Ls, TCf, TCs, best_f, best_s, spt_gap_pct : grids and optima
+    """
     lam, mu, s = P3["lam"], P3["mu"], P3["s_analysis"]
     CsC = STAFF["BIM coordinator"][1]
-    rows_hf, s_hf = homog_optimum(homog_results)
-    if homog_spt is not None:
-        rows_hs, s_hs = homog_spt[P3_NAME]
+    costs_h, s_hf = homog_p3(hom)
+    tc_hf, L_hf = costs_h.loc[s_hf, "Total"], costs_h.loc[s_hf, "L"]
+    if spt is not None:
+        s_hs = spt["s_opt"][P3_NAME]
+        tc_hs = spt["costs"][P3_NAME].loc[s_hs, "Total SPT"]
+        L_hs = spt["costs"][P3_NAME].loc[s_hs, "L SPT"]
     else:
-        rows_hs, s_hs = cost_table_spt(lam, mu, P3["Cs"], CW, P3["range"])
-    tc_hf = next(r["TC"] for r in rows_hf if r["s"] == s_hf)
-    tc_hs = next(r["TC"] for r in rows_hs if r["s"] == s_hs)
+        rows, s_hs = cost_table_spt(lam, mu, P3["Cs"], CW, P3["range"])
+        df = cost_frame(rows)
+        tc_hs, L_hs = df.loc[s_hs, "Total"], df.loc[s_hs, "L"]
 
-    print("\n" + "=" * 78)
-    print(f"FCFS vs SPT – {P3_NAME}: paper's approximation vs real team")
-    print("=" * 78)
-
-    # --- performance: the same simulated RFIs in all four columns
-    print("All columns simulated with the same RFIs (common random numbers).")
-    print(f"'Paper' = homogeneous M/M/{s} with μ = {mu}; 'Real' = "
-          f"{team_str(ACTUAL_TEAM, True)}, routing = fastest.")
-    print("'long10%' / 'l10' = the 10% longest RFIs.")
+    # performance: the same simulated RFIs in all four columns
     runs = {
-        "Paper FCFS": simulate_mms(lam, mu, s, seed=42),
-        "Paper SPT": simulate_mms_spt(lam, mu, s, seed=42),
-        "Real FCFS": simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", "fcfs", seed=42),
-        "Real SPT": simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", "spt", seed=42),
+        "Paper FCFS": simulate_mms(lam, mu, s, seed=seed),
+        "Paper SPT": simulate_mms_spt(lam, mu, s, seed=seed),
+        "Real FCFS": simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", "fcfs", seed=seed),
+        "Real SPT": simulate_hetero(lam, MUS, ACTUAL_TEAM, "fastest", "spt", seed=seed),
     }
-    print(f"\n  {'':12s}" + "".join(f"{k:>12s}" for k in runs))
-    for label, k in COMPARE_ROWS:
-        print(f"  {label:12s}" + "".join(f"{fmt(r[k], 5):>12s}" for r in runs.values()))
-    rf, rs = runs["Real FCFS"], runs["Real SPT"]
-    print(f"  -> real team: SPT changes L by {(rs['L'] - rf['L']) / rf['L'] * 100:+.1f}% "
-          f"and Wq by {(rs['Wq'] - rf['Wq']) / rf['Wq'] * 100:+.1f}%, but the 10% "
-          f"longest RFIs wait {(rs['Wq_long'] - rf['Wq_long']) / rf['Wq_long'] * 100:+.1f}%"
-          f" longer")
+    perf = measures_frame(runs, COMPARE_ROWS)
+    wait = pd.DataFrame({k: wait_by_size(r) for k, r in runs.items()},
+                        index=pd.Index(range(1, 11), name="RFI size decile"))
 
-    # --- economic analysis: FCFS (analytical) vs SPT (simulated), same team grid
-    print("\n" + "=" * 78)
-    print(f"Economic analysis – coordinator/GC modeler mix, FCFS (analytical) vs SPT "
-          f"(simulated, {SPT_N_CUSTOMERS:,} RFIs/team)")
-    print(f"Cs_C = {CsC:,}, Cs_M = {CS_MODELER:,.0f} KRW/h. Teams explored: up to "
-          f"{SPT_GRID[0]} coordinators and {SPT_GRID[1]} GC modelers.")
-    print("=" * 78)
+    # economic analysis: FCFS (analytical) vs SPT (simulated), same team grid
     _, Lf_full, _ = hetero_cost_grid(lam, MUS, [0.0, 0.0], CW, max(SPT_GRID))
     Lf = Lf_full[:SPT_GRID[0] + 1, :SPT_GRID[1] + 1]
     Ls = spt_L_grid()
     TCf, TCs = cost_from_L(Lf), cost_from_L(Ls)
-
-    print(f"  {'s total':>7s}{'FCFS mix':>10s}{'L':>7s}{'TC FCFS':>11s}"
-          f"{'SPT mix':>10s}{'L':>7s}{'TC SPT':>11s}")
-    for s_tot in P3["range"]:
-        f, p = best_per_headcount(TCf, s_tot), best_per_headcount(TCs, s_tot)
-        cells = []
-        for b, Lg in ((f, Lf), (p, Ls)):
-            if b is None:
-                cells.append(f"{'unstable':>10s}{'':>7s}{'':>11s}")
-            else:
-                t = (b[1], s_tot - b[1])
-                cells.append(f"{team_str(t):>10s}{fmt(Lg[t]):>7s}{fmt(b[0], 0):>11s}")
-        print(f"  {s_tot:>7d}" + "".join(cells))
-
-    print("\n  Scenarios (paper, end of Section 5.3) and optimum under each discipline:")
-    print(f"  {'':26s}{'team':>7s}{'L FCFS':>9s}{'TC FCFS':>11s}{'L SPT':>9s}"
-          f"{'TC SPT':>11s}{'SPT vs FCFS':>13s}")
     bf = tuple(int(x) for x in np.unravel_index(np.nanargmin(TCf), TCf.shape))
     bs = tuple(int(x) for x in np.unravel_index(np.nanargmin(TCs), TCs.shape))
-    scen = dict(SCENARIOS)
-    scen["Optimal mix FCFS"] = bf
-    scen["Optimal mix SPT"] = bs
-    for label, t in scen.items():
-        print(f"  {label:26s}{team_str(t):>7s}{fmt(Lf[t]):>9s}{fmt(TCf[t], 0):>11s}"
-              f"{fmt(Ls[t]):>9s}{fmt(TCs[t], 0):>11s}"
-              f"{(TCs[t] - TCf[t]) / TCf[t] * 100:>+12.1f}%")
 
-    print(f"\n  optimum  paper homogeneous FCFS: s = {s_hf:<2d}  TC = {fmt(tc_hf, 0)}")
-    print(f"           paper homogeneous SPT : s = {s_hs:<2d}  TC = {fmt(tc_hs, 0)}"
-          f"  ({(tc_hs - tc_hf) / tc_hf * 100:+.1f}%)")
-    print(f"           real team mix FCFS: {team_str(bf):>6s}  TC = {fmt(TCf[bf], 0)}"
-          f"  ({(TCf[bf] - tc_hf) / tc_hf * 100:+.1f}%)")
-    print(f"           real team mix SPT : {team_str(bs):>6s}  TC = {fmt(TCs[bs], 0)}"
-          f"  ({(TCs[bs] - tc_hf) / tc_hf * 100:+.1f}%)")
+    rows = []
+    for s_tot in P3["range"]:
+        row = {"s total": s_tot}
+        for tag, TCg, Lg in (("FCFS", TCf, Lf), ("SPT", TCs, Ls)):
+            b = best_per_headcount(TCg, s_tot)
+            t = (b[1], s_tot - b[1]) if b else None
+            row.update({f"team {tag}": team_str(t) if t else "unstable",
+                        f"L {tag}": Lg[t] if t else np.nan,
+                        f"Total {tag}": b[0] if b else np.nan})
+        rows.append(row)
+    by_headcount = pd.DataFrame(rows).set_index("s total")
+
+    scen = dict(SCENARIOS, **{"Optimal mix FCFS": bf, "Optimal mix SPT": bs})
+    scenarios = pd.DataFrame([{"scenario": label, "team": team_str(t),
+                               "L FCFS": Lf[t], "Total FCFS": TCf[t],
+                               "L SPT": Ls[t], "Total SPT": TCs[t],
+                               "SPT vs FCFS (%)": (TCs[t] - TCf[t]) / TCf[t] * 100}
+                              for label, t in scen.items()]).set_index("scenario")
+
+    optima = pd.DataFrame([
+        {"model": "Paper (homogeneous μ=1.67)", "discipline": "FCFS",
+         "optimal team": f"s = {s_hf}", "L": L_hf, "Total": tc_hf},
+        {"model": "Paper (homogeneous μ=1.67)", "discipline": "SPT",
+         "optimal team": f"s = {s_hs}", "L": L_hs, "Total": tc_hs},
+        {"model": "Real team (coordinators + GC modelers)", "discipline": "FCFS",
+         "optimal team": team_str(bf), "L": Lf[bf], "Total": TCf[bf]},
+        {"model": "Real team (coordinators + GC modelers)", "discipline": "SPT",
+         "optimal team": team_str(bs), "L": Ls[bs], "Total": TCs[bs]},
+    ])
+    optima["vs paper FCFS (%)"] = (optima["Total"] - tc_hf) / tc_hf * 100
+
+    breakeven = pd.Series({"FCFS": breakeven_ratio(Lf) * CsC,
+                           "SPT": breakeven_ratio(Ls) * CsC,
+                           "derived paper value": CS_MODELER}, name="Cs_M (KRW/h)")
     second = np.sort(TCs[~np.isnan(TCs)])[1]
-    print(f"  (SPT: gap between the best and second-best team = "
-          f"{(second - TCs[bs]) / TCs[bs] * 100:.1f}%. SPT costs are simulated; with "
-          f"seeds 1-6 and 200,000 RFIs, 2C+0M beat 3C+0M by 900-1,800 KRW/h every time)")
-
-    be_f, be_s = breakeven_ratio(Lf), breakeven_ratio(Ls)
-    print(f"\n  GC modeler break-even cost (μ_M = {MUS[1]:g} fixed):")
-    print(f"    FCFS: Cs_M < {be_f:.3f}·Cs_C = {be_f * CsC:,.0f} KRW/h")
-    print(f"    SPT : Cs_M < {be_s:.3f}·Cs_C = {be_s * CsC:,.0f} KRW/h   "
-          f"(derived paper value: {CS_MODELER:,.0f} KRW/h)")
-
-    # --- Fig: mean wait vs wait of the longest RFIs, the four configurations
-    fig, ax = plt.subplots(figsize=(7.5, 4.5))
-    x = np.arange(len(runs))
-    ax.bar(x - 0.2, [r["Wq"] * HOURS_PER_DAY for r in runs.values()], 0.4,
-           label="All RFIs")
-    ax.bar(x + 0.2, [r["Wq_long"] * HOURS_PER_DAY for r in runs.values()], 0.4,
-           label="10% longest RFIs")
-    ax.set_xticks(x, list(runs))
-    ax.set_title(f"{P3_NAME}: paper M/M/{s} vs real team {team_str(ACTUAL_TEAM)}")
-    ax.set_ylabel("Mean waiting time in queue (hours)")
-    ax.legend()
-    plt.tight_layout()
-    plt.savefig(HET / "fig_spt_hetero_wait.png", dpi=130)
-    plt.close()
-
-    # --- Fig: waiting time per RFI-size decile
-    fig, ax = plt.subplots(figsize=(7.5, 4.5))
-    deciles = np.arange(1, 11)
-    for k, st in [("Paper FCFS", "o--"), ("Paper SPT", "s--"),
-                  ("Real FCFS", "o-"), ("Real SPT", "s-")]:
-        ax.plot(deciles, wait_by_size(runs[k]) * HOURS_PER_DAY, st, label=k)
-    ax.set_title(f"{P3_NAME}: who pays for SPT?")
-    ax.set_xlabel("RFI size decile (1 = shortest, 10 = longest)")
-    ax.set_ylabel("Mean waiting time in queue (hours)")
-    ax.set_xticks(deciles)
-    ax.legend()
-    plt.tight_layout()
-    plt.savefig(HET / "fig_spt_hetero_wait_by_size.png", dpi=130)
-    plt.close()
-
-    # --- Fig: total cost of the scenarios, FCFS vs SPT
-    fig, ax = plt.subplots(figsize=(9, 4.8))
-    labels = list(scen)
-    x = np.arange(len(labels))
-    ax.bar(x - 0.2, [TCf[t] for t in scen.values()], 0.4, label="FCFS (analytical)")
-    ax.bar(x + 0.2, [TCs[t] for t in scen.values()], 0.4, label="SPT (simulated)")
-    ax.axhline(tc_hf, color="0.3", ls="--", lw=1,
-               label=f"paper homogeneous optimum FCFS (s = {s_hf})")
-    ax.set_xticks(x, [f"{l}\n{team_str(t)}" for l, t in scen.items()], fontsize=8)
-    ax.set_ylabel("Total cost (KRW/hour)")
-    ax.set_title(f"{P3_NAME}: total cost per team, FCFS vs SPT")
-    ax.legend(fontsize=8)
-    plt.tight_layout()
-    plt.savefig(HET / "fig_spt_hetero_costs.png", dpi=130)
-    plt.close()
-    print(f"\nPlots saved to {HET}: fig_spt_hetero_wait.png, "
-          f"fig_spt_hetero_wait_by_size.png, fig_spt_hetero_costs.png")
-    return dict(hf=tc_hf, hs=tc_hs, ef=float(TCf[bf]), es=float(TCs[bs]))
-
-
-def main():
-    run_heterogeneous()
-    run_spt_heterogeneous()
-
-
-if __name__ == "__main__":
-    main()
+    return dict(perf=perf, wait=wait, by_headcount=by_headcount, scenarios=scenarios,
+                optima=optima, breakeven=breakeven, Lf=Lf, Ls=Ls, TCf=TCf, TCs=TCs,
+                best_f=bf, best_s=bs, tc_paper_fcfs=tc_hf, s_paper_fcfs=s_hf,
+                spt_gap_pct=(second - TCs[bs]) / TCs[bs] * 100)
