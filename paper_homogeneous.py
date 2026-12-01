@@ -283,10 +283,14 @@ def cost_table_spt(lam, mu, Cs, Cw, s_range, n_customers=100_000, seed=1):
 # ---------------------------------------------------------------------------
 # 4. PAPER CASES
 # ---------------------------------------------------------------------------
+# λ as the paper actually computed it: total RFIs / (input period in days, 22 d/month).
+# Project 2 is NOT the rounded 1.81 of Table 6: Table 10 is only reproduced with the
+# unrounded 1077 / (27·22) = 1.81313. Project 1 (22.74) and Project 3 (4.40 = 1936/440)
+# match Tables 9 and 11 as written.
 CASES = {
     "Project 1 (Busan H)": dict(lam=22.74, mu=3.00, s_actual=6, s_analysis=11,
                                 Cs=28_409, range=range(6, 15), s_opt_paper=10),
-    "Project 2 (Incheon G)": dict(lam=1.81, mu=3.00, s_actual=3, s_analysis=3,
+    "Project 2 (Incheon G)": dict(lam=1077 / (27 * 22), mu=3.00, s_actual=3, s_analysis=3,
                                   Cs=28_409, range=range(1, 6), s_opt_paper=2),
     "Project 3 (Daejeon H)": dict(lam=4.40, mu=1.67, s_actual=3, s_analysis=3,
                                   Cs=18_939, range=range(1, 8), s_opt_paper=4),
@@ -307,7 +311,7 @@ def run_homogeneous():
     for name, c in CASES.items():
         m = MMs(c["lam"], c["mu"], c["s_analysis"])
         sim = simulate_mms(c["lam"], c["mu"], c["s_analysis"], seed=42)
-        print(f"\n{name}: λ={c['lam']}, μ={c['mu']}, s={c['s_analysis']}  "
+        print(f"\n{name}: λ={c['lam']:.2f}, μ={c['mu']}, s={c['s_analysis']}  "
               f"(actual s = {c['s_actual']}, actual ρ = "
               f"{c['lam']/(c['s_actual']*c['mu']):.2f})")
         print(f"  ρ = {m.rho:.2f}")
@@ -414,7 +418,7 @@ def run_spt_homogeneous(results=None):
         fc = simulate_mms(c["lam"], c["mu"], c["s_analysis"], seed=42)
         sp = simulate_mms_spt(c["lam"], c["mu"], c["s_analysis"], seed=42)
         sims[name] = (fc, sp)
-        print(f"\n{name}: λ={c['lam']}, μ={c['mu']}, s={c['s_analysis']}, ρ={m.rho:.2f}")
+        print(f"\n{name}: λ={c['lam']:.2f}, μ={c['mu']}, s={c['s_analysis']}, ρ={m.rho:.2f}")
         print(f"  {'':12s}{'FCFS':>11s}{'FCFS':>11s}{'SPT':>11s}{'SPT vs':>9s}")
         print(f"  {'':12s}{'analyt.':>11s}{'simul.':>11s}{'simul.':>11s}{'FCFS':>9s}")
         analyt = {"L": m.L(), "Lq": m.Lq(), "W": m.W(), "Wq": m.Wq(),
