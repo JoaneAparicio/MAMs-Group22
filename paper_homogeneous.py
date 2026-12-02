@@ -205,11 +205,11 @@ def cost_table_spt(lam, mu, Cs, Cw, s_range, n_customers=100_000, seed=1):
 # unrounded 1077 / (27·22) = 1.81313. Project 1 (22.74) and Project 3 (4.40 = 1936/440)
 # match Tables 9 and 11 as written.
 CASES = {
-    "Project 1 (Busan H)": dict(lam=22.74, mu=3.00, s_actual=6, s_analysis=11,
+    "Project 1 (Busan H)": dict(rfis=1228, period="54 days", lam=22.74, mu=3.00, s_actual=6, s_analysis=11,
                                 Cs=28_409, range=range(6, 15), s_opt_paper=10),
-    "Project 2 (Incheon G)": dict(lam=1077 / (27 * 22), mu=3.00, s_actual=3, s_analysis=3,
+    "Project 2 (Incheon G)": dict(rfis=1077, period="27 months", lam=1077 / (27 * 22), mu=3.00, s_actual=3, s_analysis=3,
                                   Cs=28_409, range=range(1, 6), s_opt_paper=2),
-    "Project 3 (Daejeon H)": dict(lam=4.40, mu=1.67, s_actual=3, s_analysis=3,
+    "Project 3 (Daejeon H)": dict(rfis=1936, period="20 months", lam=4.40, mu=1.67, s_actual=3, s_analysis=3,
                                   Cs=18_939, range=range(1, 8), s_opt_paper=4),
 }
 CW = 33_792  # KRW/hour, waiting cost of one participant
@@ -245,14 +245,35 @@ def cost_frame(rows):
 
 
 def cases_table():
-    """Input data of the three projects (Table 6 of the paper)."""
+    """Table 6 of the paper (descriptions of BIM staffing in the real projects),
+    same rows and rounding as the paper. Indicators as rows, projects as columns."""
+    def col(c):
+        rho = c["lam"] / (c["s_actual"] * c["mu"])
+        return {"Total BIM RFIs": f"{c['rfis']:,}",
+                "BIM staff input period": c["period"],
+                "Number of BIM staff members (s)": str(c["s_actual"]),
+                "Mean arrival rate (λ)": f"{c['lam']:.2f}",
+                "Mean service rate (μ)": f"{c['mu']:.2f}",
+                "Server utilization rate (ρ = λ/sμ)": f"{rho:.2f}",
+                "Server idle rate (1 − ρ)": f"{1 - rho:.2f}" if rho < 1 else "N/A"}
+    return pd.DataFrame({name: col(c) for name, c in CASES.items()})
+
+
+def model_parameters_table():
+    """Parameters of the economic analysis that are NOT in Table 6; they are given in
+    the text of Section 5 of the paper:
+      s analysed : staff used for Tables 7/8 (Project 1 is unstable with its actual
+                   s = 6, so the paper analyses s = 11)
+      Cs, Cw     : service and waiting cost per hour (Section 5.2)
+      s range    : rows of Tables 9-11
+      s optimal  : optimum reported by the paper (Figs. 6-8)"""
     return pd.DataFrame({
-        name: {"λ (RFIs/day)": c["lam"], "μ (RFIs/day)": c["mu"],
-               "s actual": c["s_actual"], "ρ actual": c["lam"] / (c["s_actual"] * c["mu"]),
-               "s analysed": c["s_analysis"],
+        name: {"s analysed": c["s_analysis"],
                "ρ analysed": c["lam"] / (c["s_analysis"] * c["mu"]),
-               "Cs (KRW/h)": c["Cs"], "s optimal (paper)": c["s_opt_paper"]}
-        for name, c in CASES.items()}).T
+               "Cs (KRW/h)": c["Cs"], "Cw (KRW/h)": CW,
+               "s range (Tables 9-11)": f"{c['range'].start}-{c['range'].stop - 1}",
+               "s optimal (paper)": c["s_opt_paper"]}
+        for name, c in CASES.items()}).T.infer_objects()
 
 
 def compute_homogeneous(seed=42, seed_pn=7):
